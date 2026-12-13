@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("Rar!\x1a\a\x01\x00\xc5\x1a32\x03\x01\x00\x000000\x03000")

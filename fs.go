@@ -31,6 +31,9 @@ type entry struct {
 	ordinal    int
 }
 
+// The compile-time check that every method of the interface is implemented.
+var _ filesystem.Filesystem = (*FS)(nil)
+
 // FS reads a RAR archive as a filesystem.
 //
 // ⛔ Random access costs what the format costs. A RAR entry is a STREAM: to
