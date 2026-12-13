@@ -153,9 +153,11 @@ So the header goes out with the field zeroed, the data streams past a running
 CRC, and the header is rewritten in place. It is the same length either way,
 because only a fixed four-byte field changed.
 
-Entries carry **no timestamp**: the `Builder` contract offers none, and a time
-this package invented would be a fact about when it ran rather than about the
-file. Leaving the field out also makes the same input produce the same bytes.
+Entries carry **no timestamp by default**: the `Builder` contract offers none,
+and a time this package invented would be a fact about when it ran rather than
+about the file. Leaving the field out also makes the same input produce the same
+bytes. Set `Writer.ModTime` to record one 32-bit Unix mtime on every entry added
+afterwards (a time outside 1970..2106 is refused).
 
 ## How the writer is tested
 

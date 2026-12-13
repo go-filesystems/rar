@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path"
 	"strings"
+	"time"
 )
 
 // signature is what a RAR 5 archive begins with.
@@ -87,10 +89,13 @@ const maxNameLen = 0x10000
 // CRC, and the header is written again in place -- it is the same length either
 // way, because only a fixed four-byte field changed.
 //
-// Entries carry no timestamp. The Builder contract this shape answers to does
-// not offer one, and a time this package invented would be a fact about when it
-// ran rather than about the file; leaving the field out also makes the same
-// input produce the same bytes.
+// Entries carry no timestamp unless the caller sets ModTime. The Builder
+// contract this shape answers to does not offer one per entry, and a time this
+// package invented would be a fact about when it ran rather than about the
+// file; leaving the field out by default also makes the same input produce the
+// same bytes. When ModTime is non-zero every entry added afterwards records it
+// as a 32-bit Unix time (the format's field), so a time outside 1970..2106 is
+// refused by the Add call that would have written it.
 //
 // # Stored only
 //
@@ -98,6 +103,10 @@ const maxNameLen = 0x10000
 // unpublished, so the stored method is not a first step towards the others. It
 // is the whole of what can be written from a published specification.
 type Writer struct {
+	// ModTime, when non-zero, is recorded as the modification time of every entry
+	// added after it is set.
+	ModTime time.Time
+
 	w       io.WriteSeeker
 	started bool
 	closed  bool
@@ -190,15 +199,13 @@ func attributes(dir bool, perm os.FileMode) uint64 {
 // announce, then the compression word, the host OS, and the name with its
 // length. A reader that meets these in another order does not fail on the field
 // that moved, it fails further along on a length that is now a name.
-func fileBody(name string, flags, unpackedSize, attrs uint64, sum uint32) []byte {
+func fileBody(name string, flags, unpackedSize, attrs uint64, mtime, sum uint32) []byte {
 	var b []byte
 	b = appendVint(b, flags)
 	b = appendVint(b, unpackedSize)
 	b = appendVint(b, attrs)
 	if flags&fileHasMtime != 0 {
-		// Never set by this writer; the field is here so the layout above is the
-		// format's and not an abridgement of it.
-		b = binary.LittleEndian.AppendUint32(b, 0)
+		b = binary.LittleEndian.AppendUint32(b, mtime)
 	}
 	if flags&fileHasCRC32 != 0 {
 		b = binary.LittleEndian.AppendUint32(b, sum)
@@ -207,6 +214,19 @@ func fileBody(name string, flags, unpackedSize, attrs uint64, sum uint32) []byte
 	b = appendVint(b, hostOSUnix)
 	b = appendVint(b, uint64(len(name)))
 	return append(b, name...)
+}
+
+// mtimeField adds fileHasMtime to flags and returns the 32-bit Unix time, when
+// ModTime is set and representable; otherwise flags come back unchanged.
+func (z *Writer) mtimeField(flags uint64) (uint64, uint32, error) {
+	if z.ModTime.IsZero() {
+		return flags, 0, nil
+	}
+	u := z.ModTime.Unix()
+	if u < 0 || u > math.MaxUint32 {
+		return 0, 0, fmt.Errorf("rar: ModTime %v is outside the 32-bit Unix range of the format", z.ModTime)
+	}
+	return flags | fileHasMtime, uint32(u), nil
 }
 
 // start writes the signature and the main archive header, once.
@@ -239,7 +259,11 @@ func (z *Writer) AddDir(name string, perm os.FileMode) error {
 	if err := checkName(name); err != nil {
 		return err
 	}
-	body := fileBody(name, fileIsDir, 0, attributes(true, perm), 0)
+	flags, mt, err := z.mtimeField(fileIsDir)
+	if err != nil {
+		return err
+	}
+	body := fileBody(name, flags, 0, attributes(true, perm), mt, 0)
 	return z.writeBlock(blockFile, 0, 0, body)
 }
 
@@ -266,12 +290,15 @@ func (z *Writer) AddFile(name string, perm os.FileMode, size int64, r io.Reader)
 	if err != nil {
 		return fmt.Errorf("rar: %s: finding the header position: %w", name, err)
 	}
-	flags := uint64(fileHasCRC32)
+	flags, mt, err := z.mtimeField(fileHasCRC32)
+	if err != nil {
+		return err
+	}
 	attrs := attributes(false, perm)
 	// The checksum is not known yet, so the field goes out zeroed and is written
 	// again below. Only its four bytes change, which is why the header can be
 	// replaced where it lies.
-	header := appendBlock(nil, blockFile, blockHasData, size, fileBody(name, flags, uint64(size), attrs, 0))
+	header := appendBlock(nil, blockFile, blockHasData, size, fileBody(name, flags, uint64(size), attrs, mt, 0))
 	if _, err := z.w.Write(header); err != nil {
 		return fmt.Errorf("rar: %s: writing the header: %w", name, err)
 	}
@@ -296,7 +323,7 @@ func (z *Writer) AddFile(name string, perm os.FileMode, size int64, r io.Reader)
 	if err != nil {
 		return fmt.Errorf("rar: %s: finding the end of the entry: %w", name, err)
 	}
-	patched := appendBlock(nil, blockFile, blockHasData, size, fileBody(name, flags, uint64(size), attrs, sum.Sum32()))
+	patched := appendBlock(nil, blockFile, blockHasData, size, fileBody(name, flags, uint64(size), attrs, mt, sum.Sum32()))
 	if len(patched) != len(header) {
 		// Unreachable while the only difference is a fixed-width field, and
 		// checked anyway: a shorter header written over a longer one leaves the
